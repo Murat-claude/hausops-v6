@@ -724,6 +724,7 @@ async function ladeFunde() {
     const d = await extras.funde();
     funde = d.funde || [];
     claudeAnalysen = d.claude || {};
+    zeigeArchiv();
     const st = d.status;
     const zeit = st && new Date(st.zeit);
     const heute = zeit && zeit.toDateString() === new Date().toDateString();
@@ -737,7 +738,7 @@ function zeigeSenkungen() {
   const box = $("funde-senkungen");
   if (!box) return;
   const grenze = new Date(Date.now() - 14 * 86400000).toISOString();
-  const liste = archiv.filter((x) => x.gesenkt && x.gesenkt.d > grenze).sort((a, b) => b.gesenkt.d.localeCompare(a.gesenkt.d)).slice(0, 5);
+  const liste = archiv.filter((x) => senkungAktiv(x) && x.gesenkt.d > grenze).sort((a, b) => b.gesenkt.d.localeCompare(a.gesenkt.d)).slice(0, 5);
   box.innerHTML = "";
   if (!liste.length) return;
   const d = document.createElement("div");
@@ -993,6 +994,8 @@ async function anfrageSenden(info, archivEintrag) {
 
 // ---------- Archiv mit Ordnern ----------
 const eurK = (v) => (v ? v.toLocaleString("de-DE") + " €" : "–");
+// Eine Senkung zählt nur, solange der aktuelle Preis der gesenkte ist
+const senkungAktiv = (x) => x.gesenkt && x.preis === x.gesenkt.auf;
 function archivZeile(x) {
   const z = document.createElement("div");
   z.className = "zeile";
@@ -1008,9 +1011,10 @@ function archivZeile(x) {
   preis.className = "zahl";
   preis.textContent = eurK(x.preis);
   meta.append(preis);
-  if (x.gesenkt) { const g = document.createElement("span"); g.className = "senkung"; g.textContent = ` ↓ ${String(x.gesenkt.prozent).replace(".", ",")} % (vorher ${eurK(x.gesenkt.von)})`; meta.append(g); }
+  if (senkungAktiv(x)) { const g = document.createElement("span"); g.className = "senkung"; g.textContent = ` ↓ ${String(x.gesenkt.prozent).replace(".", ",")} % (vorher ${eurK(x.gesenkt.von)})`; meta.append(g); }
   meta.append(` · noch ${restTage(x)} Tage${x.status === "offline" ? " · ⚠️ Anzeige nicht mehr online" : ""}`);
   z.querySelector(".bewertung").textContent = x.bewertung?.empfehlung || "";
+  if (claudeAnalysen[x.id]) z.children[1].appendChild(claudeBlock(claudeAnalysen[x.id]));
   const r = z.querySelector(".rechts");
   const sel = document.createElement("select");
   sel.className = "klein"; sel.setAttribute("aria-label", "Ordner");
@@ -1045,7 +1049,7 @@ function zeigeArchiv() {
     const d = document.createElement("details");
     d.className = "ordner"; d.dataset.ordner = id;
     d.open = offen.size ? offen.has(id) : id !== "weggelegt" && liste.length > 0;
-    const gesenkt = liste.filter((x) => x.gesenkt).length;
+    const gesenkt = liste.filter(senkungAktiv).length;
     d.innerHTML = `<summary>${name}${gesenkt ? ` <span class="senkung">↓ ${gesenkt}</span>` : ""}<span class="anzahl">${liste.length}</span></summary><div class="liste"></div>`;
     const l = d.querySelector(".liste");
     if (!liste.length) l.innerHTML = `<p class="hinweis">${q ? "Nichts gefunden." : { favoriten: "Mit dem Stern merken.", beobachten: "Top- und Verhandlungs-Funde landen hier automatisch.", angefragt: "Nach einer Anfrage landet das Objekt hier.", weggelegt: "Mit „Weglegen“ aus den Funden hierher." }[id]}</p>`;

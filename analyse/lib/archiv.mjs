@@ -75,6 +75,8 @@ export function preisAenderung(eintrag, neuerPreis, jetzt = new Date()) {
   const felder = { preis: p, verlauf, aktualisiert: iso };
   if (eintrag.preis && p < eintrag.preis) {
     felder.gesenkt = { d: iso, von: eintrag.preis, auf: p, prozent: Math.round((1 - p / eintrag.preis) * 1000) / 10 };
+  } else if (eintrag.preis && p > eintrag.preis) {
+    felder.gesenkt = null; // Preis wieder gestiegen – alte Senkung gilt nicht mehr
   }
   return felder;
 }
