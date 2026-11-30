@@ -44,6 +44,7 @@ export function bewerteDetail(fund, html) {
   return {
     ampel: daten.ampel, score: daten.score, empfehlung: daten.urteil || daten.empfehlung, verhandlungsziel: daten.verhandlungsziel,
     stufe: daten.stufe, verhandlung: daten.verhandlung, nein_wenn: daten.nein_wenn,
+    note: daten.tiefe?.note?.note || null, cf_nach_steuer: daten.tiefe?.cf_nach_steuer ?? null,
     cashflow_vorsichtig_max: beste?.max_kaufpreis_vorsichtig ?? null,
     cashflow_monat: halten?.cashflow_monat ?? null,
     faktor: real?.kaltmiete_monat ? Math.round((daten.kaufpreis / (real.kaltmiete_monat * 12)) * 10) / 10 : null,
@@ -121,6 +122,17 @@ export async function lauf(store, holen = holenStandard, jetzt = new Date()) {
     catch (e) { if (/HTTP 4(04|10)/.test(e.message)) a.status = "offline"; return; }
     if (!html.includes(`/${a.id}-`)) { a.status = "offline"; return; } // weitergeleitet = Anzeige gelöscht
     a.status = "online";
+    // Mietangebote: nur die Miete verfolgen und mit der Anmiet-Rechnung bewerten
+    if (/mieten/.test(a.kategorie || "")) {
+      const neu = leseKleinanzeigenHtml(html).kaufpreis;
+      if (!neu) return;
+      const felder = preisAenderung(a, neu, jetzt);
+      Object.assign(a, felder);
+      const am = anmietRechnung({ ...a, preis: neu });
+      if (am) a.bewertung = { stufe: am.stufe, ampel: am.ampel, empfehlung: am.empfehlung, max_kaufpreis: null, weg: am.beste.name };
+      if (felder.gesenkt) senkungen.push({ eintrag: a, senkung: felder.gesenkt, stufe: am?.stufe });
+      return;
+    }
     const bw = bewerteDetail({ ...a, kategorie: a.kategorie || "Haus" }, html);
     if (!bw?.kaufpreis) return;
     const felder = preisAenderung(a, bw.kaufpreis, jetzt);

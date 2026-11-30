@@ -5,6 +5,7 @@ import { umbauStrategien, umbauRisiken, UMBAU_ANNAHMEN } from "./umbau.js";
 import { marktFuer, MARKT_QUELLE } from "./markt.js";
 import { wertermittlung } from "./ertragswert.js";
 import { ferienStrategie, istFerienregion, FERIEN_ANNAHMEN } from "./ferien.js";
+import { nachSteuer, gebaeudeAnteil, afaSatz, grenzpreis, scoreBerechnen, stresstests, STEUER_ANNAHMEN } from "./tiefenanalyse.js";
 import { SUCHPROFIL, PROFIL_AUSSCHLUSS } from "./suchprofil.js";
 
 export const STANDARD_ANNAHMEN = {
@@ -24,6 +25,7 @@ export const STANDARD_ANNAHMEN = {
   monteur_preis: 13,      // € pro Bett und Nacht
   ...UMBAU_ANNAHMEN,      // Umbau Büro/Hotel → Wohnen (siehe lib/umbau.js)
   ...FERIEN_ANNAHMEN,     // Ferienvermietung Winterberg/Sauerland (siehe lib/ferien.js)
+  ...STEUER_ANNAHMEN,     // persönlicher Steuersatz für den Cashflow nach Steuer (siehe lib/tiefenanalyse.js)
 };
 
 const r5 = (v) => Math.round(v / 5000) * 5000;
@@ -72,7 +74,8 @@ function sanierungSchaetzung(e) {
   else if (e.sanierungsjahr && e.sanierungsjahr >= 2005) st = SANIERUNG_STUFEN.kleinigkeiten;
   else if (e.baujahr && e.baujahr < 1950) st = SANIERUNG_STUFEN.altbau;
   else if (e.baujahr && e.baujahr < 1980) st = SANIERUNG_STUFEN.auffrischen;
-  let proM2 = st.m2;
+  // Eigentumswohnung: nur das Sondereigentum (Dach, Fassade, Heizung laufen über die Gemeinschaft) – etwa 60 % der Hauskosten
+  let proM2 = /wohnung/i.test(e.objektart || "") && st !== SANIERUNG_STUFEN.kleinigkeiten ? Math.round(st.m2 * 0.6 / 10) * 10 : st.m2;
   let grund = `Annahme: ${st.text}, ca. ${proM2} €/m² (Spanne ${st.spanne} €/m²)`;
   // Schlechte Energieklasse: Dämmung, Fenster oder Heizung anteilig
   if (["E", "F", "G", "H"].includes(e.energieklasse) && st !== SANIERUNG_STUFEN.sanieren) { proM2 += 150; grund += `, plus ca. 150 €/m² Energie (Klasse ${e.energieklasse})`; }
@@ -183,7 +186,8 @@ export function auswerten(eingabe, annahmenTeil = {}) {
   });
   const szenarien = {
     // Liegt die Ist-Miete deutlich über dem Markt, droht bei Mieterwechsel weniger Miete
-    vorsichtig: szen(istMiete > 0 && !e.merkmale.leer ? Math.min(1, (marktMiete * 1.1) / realMiete) : 0.9, 1.5, 5, 3),
+    // Vorsichtig wie im Skill "immobilien-tiefenanalyse": Mietausfall 4 %, Instandhaltung +2 €/m², Sanierung +30 %, geschätzte Miete −5 %
+    vorsichtig: szen(istMiete > 0 && !e.merkmale.leer ? Math.min(1, (marktMiete * 1.1) / realMiete) : 0.95, 1.3, 4, 2),
     realistisch: szen(1, 1, 3, 0),
     gut: szen(istMiete > 0 && !e.merkmale.leer ? 1.05 : 1.08, 0.7, 2, -2),
   };
@@ -196,8 +200,14 @@ export function auswerten(eingabe, annahmenTeil = {}) {
   const vors = fl && kp ? rechneSzenario(basis, szenarien.vorsichtig, fin) : null;
   // Stresstest immer: Zins +1 %-Punkt im realistischen Szenario
   const stress = fl && kp ? rechneSzenario(basis, szenarien.realistisch, { ...fin, zins_aufschlag: 1 }) : null;
+  // Cashflow nach Steuer (Skill: Abschreibung und Zinsen mindern die Steuer; Steuersatz als Annahme)
+  const steuerO = (preis) => ({ kp: preis, nkProzent, baujahr: e.sanierungsjahr >= 2023 ? e.sanierungsjahr : e.baujahr, anteil: gebaeudeAnteil(e, num(a.bodenrichtwert_m2), preis), steuersatz: num(a.steuersatz) });
+  const cfSteuer = (preis, sz) => { const r = rechneSzenario({ ...basis, kaufpreis: preis }, sz, fin); return nachSteuer(r, sz, steuerO(preis)).cfNachSteuer; };
+  const steuerReal = real ? nachSteuer(real, szenarien.realistisch, steuerO(kp)) : null;
+  const steuerVors = vors ? nachSteuer(vors, szenarien.vorsichtig, steuerO(kp)) : null;
+  if (steuerReal) annahmenListe.push(`Steuer: ${dz(a.steuersatz, 0)} % Grenzsteuersatz (Annahme), Abschreibung ${dz(afaSatz(e.baujahr), 1)} % auf den Gebäudeanteil (${Math.round(steuerO(kp).anteil * 100)} %) = ${eur(steuerReal.afa)}/Jahr; steuerliches Ergebnis ${eur(steuerReal.ergebnis)} → ${steuerReal.steuer < 0 ? "Erstattung " + eur(-steuerReal.steuer) : "Steuer " + eur(steuerReal.steuer)} im Jahr. Vereinfachte Rechnung – Steuerberater fragen.`);
   // Amtliche Plausibilitätsprüfung: Ertrags- bzw. Vergleichswert nach ImmoWertV mit Gutachterausschuss-Daten
-  const wert = kp && fl ? wertermittlung({ ...e, einheiten }, { ortName: markt?.name || "Hamm", bodenrichtwert: num(a.bodenrichtwert_m2), jahresmiete: istMiete > 0 ? istMiete * 12 : 0 }) : null;
+  const wert = kp && fl ? wertermittlung({ ...e, einheiten }, { ortName: markt?.name || "", bodenrichtwert: num(a.bodenrichtwert_m2), jahresmiete: istMiete > 0 ? istMiete * 12 : 0 }) : null;
   const ueberWert = wert && kp > wert.wert * 1.15;
 
   // ---- Strategien
@@ -206,19 +216,24 @@ export function auswerten(eingabe, annahmenTeil = {}) {
 
   if (real && !istGrundstueck && (!istGewerbe || istMiete > 0)) {
     // Höchstpreis wie bei der Bank: der niedrigere Wert aus Cashflow 0 (realistisch) und Kapitaldienstdeckung 1,1 (vorsichtig)
-    const maxKp = Math.min(maxKaufpreisCashflowNull(basis, szenarien.realistisch, fin), maxKaufpreisDscr(basis, szenarien.vorsichtig, fin, 1.1));
+    // Skill: Obergrenze = niedrigerer Wert aus (a) Cashflow nach Steuer = 0 im realistischen Fall und (b) Kapitaldienstdeckung 1,1 im vorsichtigen Fall
+    const maxKp = Math.min(grenzpreis((p) => cfSteuer(p, szenarien.realistisch) >= 0, kp * 3), maxKaufpreisDscr(basis, szenarien.vorsichtig, fin, 1.1));
+    const maxKpVors = Math.min(grenzpreis((p) => cfSteuer(p, szenarien.vorsichtig) >= 0, kp * 3), maxKaufpreisDscr(basis, szenarien.vorsichtig, fin, 1.1));
     const cf = real.cashflowMonat;
+    const cfn = steuerReal.cfNachSteuer;
     // Bei nur geschätzter Miete braucht "gut" einen deutlichen Puffer
     const mieteBelegt = istMiete > 0 && !e.merkmale.leer;
     const gutGrenze = mieteBelegt ? 100 : 300;
     strategien.push({
       buchstabe: "A",
       name: "Halten & vermieten",
-      max_kaufpreis_vorsichtig: r5(Math.min(maxKaufpreisCashflowNull(basis, szenarien.vorsichtig, fin), maxKaufpreisDscr(basis, szenarien.vorsichtig, fin, 1.1))),
-      eignung: cf >= gutGrenze && vors.cashflowMonat >= -100 && maxKp >= kp ? "gut" : cf >= -150 ? "bedingt" : "nein",
+      max_kaufpreis_vorsichtig: r5(maxKpVors),
+      // Bewertet wird der Cashflow nach Steuer (Skill); vor Steuer wird mit angezeigt
+      eignung: cfn >= gutGrenze && steuerVors.cfNachSteuer >= -100 && maxKp >= kp ? "gut" : cfn >= -150 ? "bedingt" : "nein",
       cashflow_monat: Math.round(cf),
+      cashflow_nach_steuer: Math.round(cfn),
       max_kaufpreis: r5(maxKp),
-      begruendung: `Faktor ${real.faktor ? dz(real.faktor, 1) : "–"}, Bruttorendite ${real.bruttorendite ? dz(real.bruttorendite, 1) : "–"} %, vorsichtig ${eur(vors.cashflowMonat)}/Monat. Mit ${eur(ek)} Eigenkapital, ${dz(a.zins)} % Zins und ${dz(a.tilgung)} % Tilgung. Höchstpreis = niedrigerer Wert aus Cashflow 0 (realistisch) und Kapitaldienstdeckung 1,1 (vorsichtig).`,
+      begruendung: `Faktor ${real.faktor ? dz(real.faktor, 1) : "–"}, Bruttorendite ${real.bruttorendite ? dz(real.bruttorendite, 1) : "–"} %. Cashflow vor Steuer ${eur(cf)}, nach Steuer ${eur(cfn)}/Monat (vorsichtig ${eur(steuerVors.cfNachSteuer)}). Mit ${eur(ek)} Eigenkapital, ${dz(a.zins)} % Zins und ${dz(a.tilgung)} % Tilgung. Höchstpreis = niedrigerer Wert aus Cashflow nach Steuer 0 (realistisch) und Kapitaldienstdeckung 1,1 (vorsichtig).`,
       nein_wenn: `die Miete unter ${eur(realMiete - Math.max(cf, 0))}/Monat fällt oder der Zins bei der Anschlussfinanzierung deutlich steigt`,
     });
   }
@@ -344,9 +359,20 @@ export function auswerten(eingabe, annahmenTeil = {}) {
   if (ampel === "gruen" && (beste.max_kaufpreis || 0) < kp) ampel = "gelb";
   // Bei fraglichen Daten nie Grün – erst prüfen
   if (warnungen.length && ampel === "gruen") ampel = "gelb";
-  let score = { gruen: 75, gelb: 50, rot: 25 }[ampel];
-  if (real?.faktor) score += Math.max(-15, Math.min(15, Math.round((18 - real.faktor) * 2)));
-  score = Math.max(5, Math.min(95, score));
+  // Score nach dem Skill: fünf Bereiche gewichtet, Note A+ bis F
+  const tiefe = scoreBerechnen({
+    abweichungWert: wert ? (kp / wert.wert - 1) * 100 : null,
+    wertUnsicher: wert ? !wert.g?.eigene : true,
+    cfNachSteuer: steuerReal ? steuerReal.cfNachSteuer : null,
+    dscr: real?.rateMonat ? real.reinertrag / (real.rateMonat * 12) : null,
+    ortName: markt?.name, besteEignung: beste?.eignung, faktor: real?.faktor, zins: num(a.zins),
+    mieteBelegt: istMiete > 0 && !e.merkmale.leer, ferien: istFerienregion(e),
+  });
+  // Bei unplausiblen Daten keine Note – erst Daten prüfen
+  if (warnungen.length) tiefe.note = { note: "–", text: "Erst Daten prüfen" };
+  const score = tiefe.gesamt;
+  // K.-o.-Kriterium (Skill): dauerhaft negativer Cashflow nach Steuer ohne klare Wertsteigerungsstrategie
+  const ko = steuerReal && steuerReal.cfNachSteuer < -150 && !kern.some((s) => s.eignung === "gut") ? "Dauerhaft negativer Cashflow nach Steuer ohne tragfähige Wertsteigerungsstrategie" : null;
   const solide = kern.filter((s) => s.name !== "Service-Apartments");
   const maxPreise = (solide.length ? solide : kern).map((s) => s.max_kaufpreis).filter((v) => v > 0);
   const besterMax = maxPreise.length ? Math.max(...maxPreise) : null;
@@ -364,7 +390,9 @@ export function auswerten(eingabe, annahmenTeil = {}) {
   if (ampel === "gruen" && ueberWert) ampel = "gelb";
   const lohnt = !warnungen.length && ampel === "gruen";
   // Stufe für die Funde: Top (trägt sich zum Angebotspreis, auch vorsichtig) – Verhandeln (bis −15 %) – Nein
-  const stufe = lohnt ? (datenluecken.length ? "pruefen" : "top") : !warnungen.length && besterMax && besterMax >= kp * 0.85 ? "verhandeln" : "nein";
+  // Top braucht zusätzlich mindestens Note A (Score ≥ 70) und kein K.-o.-Kriterium
+  const stufe = lohnt && score >= 70 && !ko ? (datenluecken.length ? "pruefen" : "top")
+    : !warnungen.length && besterMax && besterMax >= kp * 0.85 ? "verhandeln" : "nein";
   const weg = beste && (solide.length ? [...solide] : kern).sort((x, y) => (y.max_kaufpreis || 0) - (x.max_kaufpreis || 0))[0];
   // ---- Verhandlung: Einstieg / Ziel / Schmerzgrenze aus realistischem und vorsichtigem Höchstpreis
   let verhandlung = null;
@@ -406,7 +434,10 @@ export function auswerten(eingabe, annahmenTeil = {}) {
   if (ortsWerte.length) annahmenListe.push(`Marktwerte ${markt.name}: ${ortsWerte.join(", ")} (${markt.quelle})`);
 
   const daten = {
-    urteil, stufe, datenluecken, verhandlung, schnell, markt_ort: markt?.name || null,
+    urteil, stufe, datenluecken, verhandlung,
+    tiefe: { ...tiefe, ko, cf_nach_steuer: steuerReal ? Math.round(steuerReal.cfNachSteuer) : null, cf_nach_steuer_vorsichtig: steuerVors ? Math.round(steuerVors.cfNachSteuer) : null,
+      steuer: steuerReal ? { afa: Math.round(steuerReal.afa), ergebnis: Math.round(steuerReal.ergebnis), steuer: Math.round(steuerReal.steuer) } : null,
+      stresstests: real ? stresstests(basis, szenarien.realistisch, fin) : [] }, schnell, markt_ort: markt?.name || null,
     nein_wenn: (lohnt ? beste : weg)?.nein_wenn || null,
     titel: e.titel || [e.objektart, e.ort].filter(Boolean).join(" in ") || "Objekt",
     ort: e.ort || null, objektart: e.objektart || null, baujahr: e.baujahr || null,
@@ -493,7 +524,7 @@ ${d.nein_wenn ? `\n**Die Antwort wäre NEIN, wenn** ${d.nein_wenn}.\n` : ""}${d.
 | Preis pro m² | ${sc.preis_m2 ? eur(sc.preis_m2) : "–"}${sc.vergleich_m2 ? ` (Ø Kaufpreis ${sc.vergleich_ort || "Hamm"}: ${eur(sc.vergleich_m2)}, ${sc.vergleich_quelle})${ok(sc.preis_ok)}` : ""} |
 | Wert (ImmoWertV) | ${sc.wert ? `${eur(sc.wert.wert)} ${sc.wert.methode} – Angebot ${sc.wert.abweichung >= 0 ? sc.wert.abweichung + " % darüber" : -sc.wert.abweichung + " % darunter"}${sc.wert.abweichung > 15 ? " ❌" : sc.wert.abweichung <= 0 ? " ✅" : ""}` : "–"} |
 | Kaufpreisfaktor | ${sc.faktor ? dz(sc.faktor, 1) + " (Ziel ≤ 20)" + ok(sc.faktor_ok) : "–"} |
-| Cashflow realistisch | ${sc.cashflow != null ? eur(sc.cashflow) + "/Monat · bei Zins +1 %: " + eur(sc.cashflow_stress) : "–"} |
+| Cashflow realistisch | ${sc.cashflow != null ? `nach Steuer **${eur(d.tiefe?.cf_nach_steuer)}**/Monat · vor Steuer ${eur(sc.cashflow)} · bei Zins +1 %: ${eur(sc.cashflow_stress)}` : "–"} |
 | Kapitaldienstdeckung | ${sc.dscr ? dz(sc.dscr) + (sc.dscr >= 1.2 ? " ✅" : " (Banken wollen meist ≥ 1,2)") : "–"} |
 | Leerstand verkraftbar | ${sc.break_even_leerstand != null ? (sc.break_even_leerstand > 0 ? `bis ${sc.break_even_leerstand} % der Miete` : "keiner – schon voll vermietet negativ") : "–"} |
 | Eigenkapitalrendite inkl. Tilgung | ${sc.ek_rendite_tilgung != null ? sc.ek_rendite_tilgung + " % im Jahr auf das Eigenkapital" : "–"} |
@@ -501,6 +532,15 @@ ${d.nein_wenn ? `\n**Die Antwort wäre NEIN, wenn** ${d.nein_wenn}.\n` : ""}${d.
 | Ist-Miete | ${e.ist_miete_jahr ? eur(e.ist_miete_jahr / 12) + " im Monat" : e.ist_miete_monat ? eur(e.ist_miete_monat) + " im Monat" : "fehlt – anfragen"}${e.hausgeld_monat ? ` · Hausgeld ${eur(e.hausgeld_monat)}` : ""} |
 | Ampel | ${{ gruen: "🟢 Grün", gelb: "🟡 Gelb", rot: "🔴 Rot" }[d.ampel]} |
 
+## Score nach Tiefenanalyse: ${d.tiefe?.note?.note} (${d.tiefe?.gesamt}/100) – ${d.tiefe?.note?.text}
+| Bereich | Punkte |
+|---|---|
+| A · Wert & Vergleichspreise (25 %) | ${d.tiefe?.A}${d.tiefe?.unsicher ? " (geringe Sicherheit: keine eigenen Gutachterdaten für den Ort)" : ""} |
+| B · Miete & Cashflow (20 %) | ${d.tiefe?.B} |
+| C · Lage (20 %) | ${d.tiefe?.C} (nur Ortsebene – Mikrolage bei der Besichtigung prüfen) |
+| D · Strategien (20 %) | ${d.tiefe?.D} |
+| E · Markt & Zins (15 %) | ${d.tiefe?.E} |
+${d.tiefe?.ko ? `\n**K.-o.-Kriterium:** ${d.tiefe.ko}.\n` : ""}
 ## Strategien
 | Strategie | Urteil | Ergebnis (realistisch) | lohnt bis (realistisch) | lohnt bis (vorsichtig) |
 |---|---|---|---|---|
@@ -519,7 +559,7 @@ ${Object.entries(fragen).map(([wer, l]) => `**${wer}**\n${l.map((x) => "- " + x)
 
 ${d.strategien.map((s) => `**${s.buchstabe ? s.buchstabe + " · " : ""}${s.name}** – ${s.begruendung}`).join("\n\n")}
 
-${sc.wert ? `**Wertermittlung nach ImmoWertV (${sc.wert.methode})** – ${sc.wert.text}. Quelle: ${sc.wert.quelle}.\n\n` : ""}**Annahmen (im Rechner und unter „Annahmen anpassen“ änderbar)**
+${d.tiefe?.stresstests?.length ? `**Stresstests (Cashflow vor Steuer, Kapitaldienstdeckung)**\n\n| Test | Cashflow/Monat | Deckung |\n|---|---|---|\n${d.tiefe.stresstests.map((t) => `| ${t.name} | ${eur(t.cf)} | ${t.dscr != null ? dz(t.dscr) : "–"} |`).join("\n")}\n\n` : ""}${sc.wert ? `**Wertermittlung nach ImmoWertV (${sc.wert.methode})** – ${sc.wert.text}. Quelle: ${sc.wert.quelle}.\n\n` : ""}**Annahmen (im Rechner und unter „Annahmen anpassen“ änderbar)**
 ${annahmen.map((x) => "- " + x).join("\n")}
 - Finanzierung: ${dz(a.zins)} % Zins, ${dz(a.tilgung)} % Tilgung, Kaufnebenkosten ${dz(num(a.grest) + num(a.notar) + makler)} % (Grunderwerbsteuer NRW ${dz(a.grest)} %, Notar ${dz(a.notar)} %, Makler ${dz(makler)} %${e.makler_prozent == null || e.makler_prozent === "" ? " – Annahme" : ""})
 

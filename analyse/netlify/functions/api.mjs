@@ -20,6 +20,7 @@ import { timingSafeEqual, createHash } from "node:crypto";
 import { sendePush } from "../../lib/push.mjs";
 import { leseKleinanzeigenHtml } from "../../lib/inserat-parse.js";
 import { einfuegen, aufraeumen, bereinige } from "../../lib/archiv.mjs";
+import { anmietRechnung } from "../../lib/ferien.js";
 
 const MAX_CHAT = 400;
 
@@ -57,12 +58,62 @@ function bereinigeEintraege(eintraege) {
   }));
 }
 
-export function erstelleHandler(store, zugang, benachrichtige = (n) => sendePush(store, n)) {
+// Claude-Tiefenanalyse: ein geplanter Claude-Lauf holt Kandidaten und speichert seine Analyse.
+// Eigener, eingeschränkter Schlüssel (CLAUDE_TOKEN) – kann nur diese zwei Dinge, nicht die ganze App.
+const MAX_ANALYSEN = 400;
+function bereinigeAnalyse(b = {}) {
+  const t = (v, n) => String(v ?? "").slice(0, n);
+  const liste = (v, n, m) => (Array.isArray(v) ? v.slice(0, n).map((x) => t(x, m)) : []);
+  const zahl = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : null);
+  return {
+    id: t(b.id, 80).replace(/[^\w-]/g, ""), url: t(b.url, 500), titel: t(b.titel, 200),
+    note: t(b.note, 3), score: zahl(b.score), urteil: t(b.urteil, 400),
+    max_kaufpreis: zahl(b.max_kaufpreis), verhandlungsziel: zahl(b.verhandlungsziel), cf_nach_steuer: zahl(b.cf_nach_steuer),
+    gruende: liste(b.gruende, 5, 240), risiken: liste(b.risiken, 5, 240), naechste_schritte: liste(b.naechste_schritte, 5, 240),
+    nein_wenn: t(b.nein_wenn, 400), quellen: liste(b.quellen, 12, 300), bericht: t(b.bericht, 20000),
+    zeit: new Date().toISOString(),
+  };
+}
+async function claudeRoute(req, store, teile, benachrichtige) {
+  const KEY = "claude/analysen";
+  if (teile[1] === "kandidaten" && req.method === "GET") {
+    // Die besten noch nicht von Claude geprüften Funde der letzten 4 Tage, dazu Favoriten aus dem Archiv
+    const funde = (await store.get("funde/liste", { type: "json" })) || [];
+    const analysen = (await store.get(KEY, { type: "json" })) || {};
+    const archiv = (await store.get("archiv/liste", { type: "json" })) || [];
+    const grenze = new Date(Date.now() - 4 * 86400000).toISOString();
+    const rang = (f) => (f.gut ? 3 : f.verhandeln ? 2 : 0) + (f.bewertung?.score || 0) / 100;
+    const kandidaten = funde.filter((f) => f.bewertung && !analysen[f.id] && (f.gefunden || "") > grenze && (f.gut || f.verhandeln || (f.bewertung.score || 0) >= 50))
+      .sort((a, b) => rang(b) - rang(a)).slice(0, 5)
+      .map((f) => ({ id: f.id, url: f.url, titel: f.titel, ort: f.ort, kategorie: f.kategorie, preis: f.preis, flaeche: f.flaeche, miete: Boolean(f.miete), app: { stufe: f.bewertung.stufe, empfehlung: f.bewertung.empfehlung, score: f.bewertung.score, cashflow_monat: f.bewertung.cashflow_monat, beste: f.bewertung.beste } }));
+    const favoriten = archiv.filter((x) => x.ordner === "favoriten" && x.url?.startsWith("https://") && !analysen[x.id]).slice(0, 2)
+      .map((x) => ({ id: x.id, url: x.url, titel: x.titel, ort: x.ort, kategorie: x.kategorie, preis: x.preis, favorit: true }));
+    return json(200, { kandidaten: [...favoriten, ...kandidaten].slice(0, 5) });
+  }
+  if (teile[1] === "analyse" && req.method === "POST") {
+    let b; try { b = await req.json(); } catch { b = null; }
+    const a = bereinigeAnalyse(b || {});
+    if (!a.id || !a.urteil) return json(400, { fehler: "id und urteil fehlen" });
+    const analysen = (await store.get(KEY, { type: "json" })) || {};
+    analysen[a.id] = a;
+    const neueste = Object.fromEntries(Object.entries(analysen).sort((x, y) => (y[1].zeit || "").localeCompare(x[1].zeit || "")).slice(0, MAX_ANALYSEN));
+    await store.setJSON(KEY, neueste);
+    if (["A+", "A"].includes(a.note)) await benachrichtige({ titel: `🧠 Claude: Note ${a.note} – ${a.titel}`.slice(0, 90), text: a.urteil.slice(0, 160), url: "/#funde" }).catch(() => 0);
+    return json(200, { ok: true });
+  }
+  return json(404, { fehler: "Unbekannte Anfrage" });
+}
+
+export function erstelleHandler(store, zugang, benachrichtige = (n) => sendePush(store, n), claudeToken = process.env.CLAUDE_TOKEN) {
   return async (req) => {
-    if (!codeOk(req.headers.get("x-zugang"), zugang)) return json(401, { fehler: "Zugangscode falsch" });
     const url = new URL(req.url);
     const teile = url.pathname.replace(/^\/api\/?/, "").split("/").filter(Boolean);
     const methode = req.method;
+    if (teile[0] === "claude" && req.headers.get("x-claude-token")) {
+      if (!codeOk(req.headers.get("x-claude-token"), claudeToken)) return json(401, { fehler: "Schlüssel falsch" });
+      return claudeRoute(req, store, teile, benachrichtige);
+    }
+    if (!codeOk(req.headers.get("x-zugang"), zugang)) return json(401, { fehler: "Zugangscode falsch" });
     const body = async () => { try { return await req.json(); } catch { return null; } };
 
     if (teile[0] === "start" && methode === "GET") {
@@ -169,6 +220,15 @@ export function erstelleHandler(store, zugang, benachrichtige = (n) => sendePush
       const ziele = alle.slice(von, von + anzahl);
       const ergebnis = [];
       for (const f of ziele) {
+        // Mietangebote (Anmieten zur Ferienvermietung) nie mit der Kauf-Rechnung bewerten
+        if (f.miete || /mieten/.test(f.kategorie || "")) {
+          f.miete = true;
+          f.bewertung = anmietRechnung(f);
+          f.gut = f.bewertung?.stufe === "top";
+          f.verhandeln = ["verhandeln", "pruefen"].includes(f.bewertung?.stufe);
+          ergebnis.push({ titel: f.titel, gut: f.gut, verhandeln: f.verhandeln, miete: true });
+          continue;
+        }
         try {
           const r = await fetch(f.url, { headers: { "User-Agent": "immo-scout/1.0 (private Objektsuche, wenige Abrufe)", "Accept-Language": "de-DE" } });
           if (!r.ok) { ergebnis.push({ titel: f.titel, fehler: r.status }); continue; }
@@ -186,7 +246,8 @@ export function erstelleHandler(store, zugang, benachrichtige = (n) => sendePush
     if (teile[0] === "funde" && methode === "GET") {
       const funde = (await store.get("funde/liste", { type: "json" })) || [];
       const status = await store.get("scout/status", { type: "json" });
-      return json(200, { funde, status });
+      const claude = (await store.get("claude/analysen", { type: "json" })) || {};
+      return json(200, { funde, status, claude });
     }
 
     // ---------- Merkliste: Favoriten und To-dos (gemeinsam) ----------

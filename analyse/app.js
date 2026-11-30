@@ -411,17 +411,20 @@ function zeigeUeberblick(r) {
   const stufeText = { top: "Top-Objekt", verhandeln: "Mit Verhandlung", pruefen: "Erst prüfen", nein: "Lohnt sich nicht" }[d.stufe] || { gruen: "Interessant", gelb: "Prüfenswert", rot: "Lohnt sich nicht" }[d.ampel] || "Bewertung";
   $("ueberblick").innerHTML = `
     <div class="hero ${esc(d.ampel || "")}">
-      <div class="hero-kopf"><span class="badge ${esc(d.stufe || d.ampel || "")}">${esc(stufeText)}</span><span class="score" title="Bewertung 0–100">${d.score ?? "?"}<small>/100</small></span></div>
+      <div class="hero-kopf"><span class="badge ${esc(d.stufe || d.ampel || "")}">${esc(stufeText)}</span><span class="score" title="Score nach Tiefenanalyse (0–100)">${d.tiefe?.note ? `<small>Note</small> ${esc(d.tiefe.note.note)} · ` : ""}${d.score ?? "?"}<small>/100</small></span></div>
       <span class="eyebrow">${esc([d.objektart, d.ort, d.baujahr && "Bj. " + d.baujahr].filter(Boolean).join(" · "))}</span>
       <h2>${esc(aktuell.titel)}</h2>
       ${d.urteil || d.empfehlung ? `<p class="urteil">${esc(d.urteil || d.empfehlung)}</p>` : ""}
       ${d.nein_wenn ? `<p class="hinweis">Die Antwort wäre NEIN, wenn ${esc(d.nein_wenn)}.</p>` : ""}
       <div class="hinweis">${aktuell.autor ? "Analysiert von " + esc(aktuell.autor) + " · " : ""}${aktuell.datum ? new Date(aktuell.datum).toLocaleDateString("de-DE") : ""}${aktuell.link ? ` · <a href="${esc(aktuell.link)}" target="_blank" rel="noopener">Zum Inserat</a>` : ""}</div>
     </div>
+    <div id="claude-im-objekt"></div>
     ${d.warnungen?.length ? `<div class="warnbox"><b>Bitte zuerst prüfen – die Daten wirken nicht plausibel:</b><ul>${d.warnungen.map((w) => `<li>${esc(w)}</li>`).join("")}</ul><span class="hinweis">Mit „Eingaben ändern“ korrigieren und neu auswerten.</span></div>` : ""}
     ${r ? `<div class="kpis haupt-kpis">
       ${kpi(eur(d.verhandlung?.ziel ?? d.verhandlungsziel), d.verhandlung ? `Verhandlungsziel · Einstieg ${eur(d.verhandlung.einstieg)} · max. ${eur(d.verhandlung.schmerzgrenze)}` : "Verhandlungsziel", "messing")}
-      ${kpi(`<span class="${r.cashflowMonat < 0 ? "neg" : "pos"}">${eur(r.cashflowMonat)}</span>`, "Cashflow im Monat (realistisch)")}
+      ${d.tiefe?.cf_nach_steuer != null
+        ? kpi(`<span class="${d.tiefe.cf_nach_steuer < 0 ? "neg" : "pos"}">${eur(d.tiefe.cf_nach_steuer)}</span>`, `Cashflow nach Steuer im Monat · vor Steuer ${eur(r.cashflowMonat)}`)
+        : kpi(`<span class="${r.cashflowMonat < 0 ? "neg" : "pos"}">${eur(r.cashflowMonat)}</span>`, "Cashflow im Monat (realistisch)")}
       ${sc.wert ? kpi(eur(sc.wert.wert), `${esc(sc.wert.methode)} · Angebot ${sc.wert.abweichung >= 0 ? sc.wert.abweichung + " % darüber" : -sc.wert.abweichung + " % darunter"}`) : kpi(eur(r.preisM2), "Preis pro m²")}
       ${kpi(dez(r.faktor), "Kaufpreisfaktor")}
     </div>
@@ -434,6 +437,8 @@ function zeigeUeberblick(r) {
       ${kpi(eur(r.ekFuerCashflow0), "Eigenkapital für Cashflow 0")}
       ${kpi(`<span class="${r.maxKpCf0 >= num(d.kaufpreis) ? "pos" : "neg"}">${eur(r.maxKpCf0)}</span>`, `Max. Kaufpreis für Cashflow ≥ 0 (bei ${eur(r.eigenkapital)} EK)`)}
     </div></details>` : `<p class="hinweis">Für den Rechner fehlten strukturierte Zahlen – siehe Bericht.</p>`}`;
+  const caId = idAusUrl(aktuell.link);
+  if (caId && claudeAnalysen[caId]) $("claude-im-objekt").appendChild(claudeBlock(claudeAnalysen[caId]));
 }
 
 // ---------- Makleranfrage ----------
@@ -711,12 +716,14 @@ $("link-kopieren").onclick = async () => {
 
 // ---------- Funde des Scouts ----------
 let funde = [];
+let claudeAnalysen = {}; // Tiefenanalysen aus dem täglichen Claude-Lauf (Skill immobilien-tiefenanalyse)
 let fundeFilter = "gut";
 async function ladeFunde() {
   if (speicher.modus !== "gemeinsam") { $("funde-status").textContent = "Melde dich unter „Konto“ an, um die Funde des Scouts zu sehen."; $("funde").innerHTML = ""; return; }
   try {
     const d = await extras.funde();
     funde = d.funde || [];
+    claudeAnalysen = d.claude || {};
     const st = d.status;
     const zeit = st && new Date(st.zeit);
     const heute = zeit && zeit.toDateString() === new Date().toDateString();
@@ -776,6 +783,22 @@ function zeigeFunde() {
   for (const f of liste.slice(0, 120)) box.appendChild(fundKarte(f));
 }
 
+// Ergebnis der Claude-Tiefenanalyse (täglicher Lauf mit dem Skill immobilien-tiefenanalyse und Live-Recherche)
+function claudeBlock(ca) {
+  const box = el("details", "claude-analyse");
+  const sum = el("summary");
+  sum.append(el("span", "badge " + (["A+", "A"].includes(ca.note) ? "top" : ca.note === "B" ? "verhandeln" : "nein"), `🧠 Claude · Note ${ca.note || "?"}`), el("span", "claude-urteil", ca.urteil || ""));
+  box.append(sum);
+  const zahlen = [ca.max_kaufpreis ? `max. ${tsd(ca.max_kaufpreis)} €` : null, ca.verhandlungsziel ? `Ziel ${tsd(ca.verhandlungsziel)} €` : null, ca.cf_nach_steuer != null ? `Cashflow n. St. ${tsd(ca.cf_nach_steuer)} €/M.` : null, ca.score != null ? `Score ${ca.score}/100` : null].filter(Boolean).join(" · ");
+  if (zahlen) box.append(el("p", "hinweis", zahlen));
+  const liste = (titel, l) => { if (!l?.length) return; box.append(el("b", null, titel)); const u = el("ul"); for (const x of l) u.append(el("li", null, x)); box.append(u); };
+  liste("Dafür", ca.gruende); liste("Risiken", ca.risiken); liste("Nächste Schritte", ca.naechste_schritte);
+  if (ca.nein_wenn) box.append(el("p", "hinweis", "Die Antwort wäre NEIN, wenn " + ca.nein_wenn));
+  if (ca.bericht) { const b = el("div", "claude-bericht"); b.innerHTML = DOMPurify.sanitize(marked.parse(ca.bericht)); b.querySelectorAll("a").forEach((a) => { a.target = "_blank"; a.rel = "noopener"; }); box.append(b); }
+  box.append(el("p", "hinweis", `Geprüft am ${new Date(ca.zeit).toLocaleDateString("de-DE")} – Entscheidungshilfe, keine Rechts-, Steuer- oder Anlageberatung.`));
+  return box;
+}
+
 // Eine Fund-Karte: Status, Preis groß, drei Kennzahlen als Chips, Urteil in einer Zeile, Details aufklappbar, klare Aktionen
 const tsd = (v) => Math.round(v).toLocaleString("de-DE");
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
@@ -794,7 +817,9 @@ function fundKarte(f) {
   k.append(kopf, titel, preis);
   const chips = el("div", "chips");
   const fak = bw?.faktor ?? f.faktor_inserat ?? f.faktor;
-  if (bw?.cashflow_monat != null) chips.append(el("span", "chip " + (bw.cashflow_monat >= 0 ? "pos" : "neg"), `Cashflow ${bw.cashflow_monat >= 0 ? "+" : ""}${tsd(bw.cashflow_monat)} €/M.`));
+  if (bw?.note && bw.note !== "–") chips.append(el("span", "chip " + (["A+", "A"].includes(bw.note) ? "pos" : ["D", "F"].includes(bw.note) ? "neg" : ""), `Note ${bw.note}`));
+  const cfAnz = bw?.cf_nach_steuer ?? bw?.cashflow_monat;
+  if (cfAnz != null) chips.append(el("span", "chip " + (cfAnz >= 0 ? "pos" : "neg"), `Cashflow ${cfAnz >= 0 ? "+" : ""}${tsd(cfAnz)} €/M.${bw?.cf_nach_steuer != null ? " n. St." : ""}`));
   if (fak) chips.append(el("span", "chip", `Faktor ${String(fak).replace(".", ",")}`));
   if (bw?.startkapital != null) chips.append(el("span", "chip", `Startkapital ${tsd(bw.startkapital)} €`));
   if (bw?.max_kaltmiete) chips.append(el("span", "chip " + (bw.max_kaltmiete >= (f.preis || 0) ? "pos" : ""), `lohnt bis ${tsd(bw.max_kaltmiete)} € Miete`));
@@ -817,6 +842,8 @@ function fundKarte(f) {
     mehr.append(el("p", "hinweis", `${bw.beste?.name ? "Bester Weg: " + bw.beste.name + " · " : ""}${bw.ist_miete ? "mit Ist-Miete aus der Anzeige" : "Miete geschätzt (Marktmiete)"}${bw.warnungen?.length ? " · ⚠️ " + bw.warnungen[0] : ""}`));
     k.append(mehr);
   }
+  const ca = claudeAnalysen[f.id];
+  if (ca) k.append(claudeBlock(ca));
   // Aktionen: Hauptaktion groß, Merken und Weglegen als Symbol-Knöpfe
   const akt = el("div", "fund-aktionen");
   const analysieren = el("button", f.gut || f.verhandeln ? "zweit" : "", "Analysieren");

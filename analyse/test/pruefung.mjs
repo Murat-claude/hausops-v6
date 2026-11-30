@@ -131,5 +131,14 @@ const mm = mk2({ anmieten: true, anbieter: { name: "Frau Test" } }, { titel: "Wo
 const amOk = gue && gue.cashflow_monat > teuerM.cashflow_monat && gue.max_kaltmiete > teuerM.max_kaltmiete && teuerM.stufe !== "top" && /anmieten/.test(mm.email) && /Zustimmung/.test(mm.kurz) && !/€/.test(mm.email);
 console.log(amOk ? "ok    " : "FEHLER", "Anmieten: Rechnung, Winterberg-Regel, Mietanfrage", amOk ? "" : JSON.stringify([gue, teuerM]));
 fehler += amOk ? 0 : 1;
+// Tiefenanalyse (Skill): AfA-Sätze, Note, Cashflow nach Steuer, Stresstests; unbekannter Ort = geringe Sicherheit
+const ta = await import("../lib/tiefenanalyse.js");
+const mfhT = auswerten({ objektart: "Mehrfamilienhaus", ort: "59065 Hamm", kaufpreis: 380000, wohnflaeche_m2: 520, einheiten: 8, baujahr: 1972, sanierungsjahr: 2012, ist_miete_monat: 3600, beschreibung: "x".repeat(300), merkmale: { vermietet: true } }).daten;
+const gelsen = auswerten({ objektart: "Eigentumswohnung", ort: "45886 Gelsenkirchen", kaufpreis: 72000, wohnflaeche_m2: 67, baujahr: 1913, merkmale: {} }).daten;
+const taOk = ta.afaSatz(1913) === 2.5 && ta.afaSatz(1990) === 2 && ta.afaSatz(2024) === 3
+  && ["A", "A+"].includes(mfhT.tiefe.note.note) && mfhT.tiefe.stresstests.length === 5 && mfhT.tiefe.cf_nach_steuer != null
+  && gelsen.tiefe.unsicher && gelsen.tiefe.A <= 60 && gelsen.stufe !== "top";
+console.log(taOk ? "ok    " : "FEHLER", "Tiefenanalyse: AfA, Note, Steuer, Stresstests, unsichere Orte", taOk ? "" : JSON.stringify([mfhT.tiefe.note, gelsen.tiefe]));
+fehler += taOk ? 0 : 1;
 console.log(fehler ? `\n${fehler} Fehler` : "\nAlle Prüfungen bestanden");
 process.exit(fehler ? 1 : 0);
